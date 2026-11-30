@@ -108,15 +108,22 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
           pm.addPass(mlir::triton::createTritonToHFusionPass(compileOn91095));
         });
 
-  m.def("add_discrete_mask_access_conversion",
-        [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &compileMode) {
-          DiscreteMaskAccessConversionOptions opts;
-          opts.compileOn91095 = compileOn91095;
-          opts.compileMode = compileMode;
-          pm.addPass(
-              mlir::triton::createDiscreteMaskAccessConversionPass(opts));
-        });
+  m.def(
+      "add_discrete_mask_access_conversion",
+      [](mlir::PassManager &pm, bool compileOn91095,
+         const std::string &compileMode, bool allowUnsafeFallback) {
+        DiscreteMaskAccessConversionOptions opts;
+        opts.compileOn91095 = compileOn91095;
+        opts.compileMode = compileMode;
+        opts.allowUnsafeFallback = allowUnsafeFallback;
+        pm.addPass(mlir::triton::createDiscreteMaskAccessConversionPass(opts));
+      },
+      py::arg("pm"), py::arg("compile_on_910_95"), py::arg("compile_mode"),
+      py::arg("allow_unsafe_discrete_mask_fallback") = false);
+
+  m.def("add_discrete_mask_allocation_bounds", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createDiscreteMaskAllocationBoundsPass());
+  });
 
   m.def("add_triton_to_hivm", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonToHIVMPass());

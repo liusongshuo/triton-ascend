@@ -163,6 +163,26 @@ tt.func @test_makerange_slice_bubbleup(%i: index, %c: f32) -> tensor<1xi32> {
     tt.return %1 : tensor<1xi32>
 }
 
+// CHECK-LABEL: tt.func @test_makerange_vector_slice_bubbleup
+// CHECK: %[[RANGE:.*]] = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+// CHECK: tt.return %[[RANGE]] : tensor<64xi32>
+tt.func @test_makerange_vector_slice_bubbleup(%i: index) -> tensor<64xi32> {
+    %0 = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+    %1 = tensor.extract_slice %0[0][64][1] : tensor<128xi32> to tensor<64xi32>
+    tt.return %1 : tensor<64xi32>
+}
+
+// CHECK-LABEL: tt.func @test_makerange_offset_vector_slice_bubbleup
+// CHECK-DAG: %[[ZERO_RANGE:.*]] = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+// CHECK-DAG: %[[OFFSET:.*]] = arith.constant dense<64> : tensor<64xi32>
+// CHECK: %[[SHIFTED:.*]] = arith.addi %[[ZERO_RANGE]], %[[OFFSET]] : tensor<64xi32>
+// CHECK: tt.return %[[SHIFTED]] : tensor<64xi32>
+tt.func @test_makerange_offset_vector_slice_bubbleup(%i: index) -> tensor<64xi32> {
+    %0 = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+    %1 = tensor.extract_slice %0[64][64][1] : tensor<128xi32> to tensor<64xi32>
+    tt.return %1 : tensor<64xi32>
+}
+
 
 // CHECK-LABEL: tt.func @test_slice_all_bubbleup
 tt.func @test_slice_all_bubbleup(%i: index, %c: f32) -> tensor<128xi32> {

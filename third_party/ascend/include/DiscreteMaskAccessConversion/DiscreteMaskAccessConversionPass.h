@@ -32,11 +32,20 @@
 #define GEN_PASS_DECL_DISCRETEMASKACCESSCONVERSION
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h.inc"
 
+#define GEN_PASS_DECL_DISCRETEMASKALLOCATIONBOUNDS
+#include "ascend/include/DiscreteMaskAccessConversion/Passes.h.inc"
+
 #define GEN_PASS_DEF_DISCRETEMASKACCESSCONVERSION
+#include "ascend/include/DiscreteMaskAccessConversion/Passes.h.inc"
+
+#define GEN_PASS_DEF_DISCRETEMASKALLOCATIONBOUNDS
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h.inc"
 
 namespace mlir {
 namespace triton {
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createDiscreteMaskAllocationBoundsPass();
 
 std::unique_ptr<OperationPass<ModuleOp>> createDiscreteMaskAccessConversionPass(
     const DiscreteMaskAccessConversionOptions &options = {});

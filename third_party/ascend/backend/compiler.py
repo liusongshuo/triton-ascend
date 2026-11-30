@@ -85,6 +85,9 @@ from triton.backends.compiler import (
 from triton.runtime.cache import get_dump_manager
 
 
+DISCRETE_MASK_ALLOCATION_BOUNDS_ATTR = "hacc.discrete_mask_allocation_bounds"
+
+
 # TODO: materialize the concrete min shape
 def min_dot_size(target: GPUTarget):
     return lambda lhsType, rhsType: (1, 1, 1)
@@ -128,6 +131,49 @@ def _get_then_remove_program_grid_transforms(mod):
     if raw is not None and remove_attr:
         remove_attr(mod, PROGRAM_GRID_TRANSFORMS_ATTR)
     return raw
+
+
+def _export_discrete_mask_allocation_bounds(mod, metadata):
+    """Move the pre-pass contract out of the module and into launch metadata.
+
+    The bounds arguments stay in the kernel signature for the discrete-mask
+    lowering.  Only the compact host-side contract is exported here; leaving
+    the module attribute in place would make hivmc reject the module.
+    """
+    get_string_attr = getattr(ascend.ir, "get_string_attr", None)
+    remove_attr = getattr(ascend.ir, "remove_attr", None)
+    if get_string_attr is None:
+        if DISCRETE_MASK_ALLOCATION_BOUNDS_ATTR in str(mod):
+            raise RuntimeError("discrete-mask allocation bounds require the matching Ascend C++ binding")
+        metadata["discrete_mask_allocation_bounds"] = None
+        return
+    try:
+        raw = get_string_attr(mod, DISCRETE_MASK_ALLOCATION_BOUNDS_ATTR)
+    except TypeError as error:
+        if DISCRETE_MASK_ALLOCATION_BOUNDS_ATTR in str(mod):
+            raise RuntimeError("discrete-mask allocation bounds contract was not attached to this module") from error
+        raw = None
+    if raw is not None and remove_attr:
+        remove_attr(mod, DISCRETE_MASK_ALLOCATION_BOUNDS_ATTR)
+    if raw is None:
+        metadata["discrete_mask_allocation_bounds"] = None
+        return
+
+    try:
+        contract = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise RuntimeError("invalid discrete-mask allocation bounds contract") from error
+    if not isinstance(contract, dict) or contract.get("version") != 1:
+        raise RuntimeError("unsupported discrete-mask allocation bounds contract version")
+    count = contract.get("pointer_arg_count")
+    if not isinstance(count, int) or count < 0:
+        raise RuntimeError("invalid discrete-mask allocation bounds pointer_arg_count")
+    hidden_types = contract.get("hidden_argument_types")
+    if hidden_types != ["i64"] * (2 * count):
+        raise RuntimeError("invalid discrete-mask allocation bounds hidden argument types")
+    if contract.get("unknown_lower") != 1 or contract.get("unknown_upper") != 0:
+        raise RuntimeError("invalid discrete-mask allocation bounds unknown sentinel")
+    metadata["discrete_mask_allocation_bounds"] = contract
 
 
 def _export_coalesce_metadata(mod, metadata, *, require_row_contract=False):
@@ -322,9 +368,14 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_licm(pm)
     passes.common.add_symbol_dce(pm)
     passes.ttir.add_loop_unroll(pm)
+    # Insert allocation bounds before graph optimize appends its originalGridX/Y
+    # hidden arguments.  The kernel argument order is therefore:
+    # user arguments -> allocation bounds -> originalGridX/Y -> grid/debug.
+    ascend.passes.ttir.add_discrete_mask_allocation_bounds(pm)
     if opt.enable_graph_optimize:
         ascend.passes.ttir.add_graph_optimize(pm, **_graph_optimize_kwargs(opt))
     pm.run(mod, 'make_ttir')
+    _export_discrete_mask_allocation_bounds(mod, metadata)
     if opt.debug:
         dump_manager = get_dump_manager(metadata["hash"])
         print(f"Dumping intermediate results to {dump_manager.cache_dir}")
@@ -381,7 +432,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False)
-        ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
+        allow_unsafe_discrete_mask_fallback = os.environ.get(
+            "TRITON_ASCEND_ALLOW_UNSAFE_DISCRETE_MASK_FALLBACK", ""
+        ).lower() in ("1", "true", "on", "yes")
+        ascend.passes.ttir.add_discrete_mask_access_conversion(
+            pm, compile_on_910_95, compile_mode, allow_unsafe_discrete_mask_fallback)
         ascend.passes.ttir.add_triton_to_annotation(pm)
         ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode)
         ascend.passes.ttir.add_triton_to_hivm(pm)

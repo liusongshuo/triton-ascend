@@ -150,6 +150,68 @@ def test_simple_signature_keeps_native_callable():
     assert launcher.wrap_handle_tensordesc(native, {0: "*fp32", 1: "i32"}) is native
 
 
+class _FakeStorage:
+
+    def __init__(self, data_ptr, nbytes):
+        self._data_ptr = data_ptr
+        self._nbytes = nbytes
+
+    def data_ptr(self):
+        return self._data_ptr
+
+    def nbytes(self):
+        return self._nbytes
+
+
+class _FakeTensor:
+
+    def __init__(self, data_ptr, storage):
+        self._data_ptr = data_ptr
+        self._storage = storage
+
+    def data_ptr(self):
+        return self._data_ptr
+
+    def untyped_storage(self):
+        return self._storage
+
+
+def test_allocation_bounds_arguments_are_appended():
+    types = launcher.argument_types({0: "*fp32", 1: "i32"}, allocation_bound_count=2)
+    assert types[-2:] == [(launcher.I64, -1), (launcher.I64, -1)]
+    assert len(types) == 6
+
+
+def test_tensor_allocation_bounds_use_storage_extent():
+    tensor = _FakeTensor(124, _FakeStorage(100, 256))
+    # data_ptr() points 24 bytes into the storage, so the lower bound is
+    # negative and the storage ends 232 bytes after data_ptr().
+    assert launcher.tensor_allocation_bounds(tensor) == (-24, 232)
+
+
+def test_tensor_allocation_bounds_unknown_is_fail_closed():
+    assert launcher.tensor_allocation_bounds(object()) == launcher.ALLOCATION_BOUNDS_UNKNOWN
+
+
+def test_wrapper_appends_bounds_after_all_original_arguments():
+    first = _FakeTensor(128, _FakeStorage(100, 192))
+    second = _FakeTensor(200, _FakeStorage(200, 64))
+    recorded = []
+    wrapped = launcher.wrap_handle_tensordesc(lambda *args: recorded.extend(args), {0: ("*fp32", "i32"), 1: "*fp32"},
+                                              2)
+    wrapped(*([None] * 9), (first, 7), second)
+    assert recorded[9:] == [first, 7, second, -28, 164, 0, 64]
+
+
+def test_descriptor_bounds_observe_descriptor_expansion_order():
+    tensor = _FakeTensor(100, _FakeStorage(80, 128))
+    descriptor = SimpleNamespace(base=tensor, shape=(16, 32), strides=(32, 1), padding="nan")
+    recorded = []
+    wrapped = launcher.wrap_handle_tensordesc(lambda *args: recorded.extend(args), {0: "tensordesc<fp32[16,32]>"}, 1)
+    wrapped(*([None] * 9), descriptor)
+    assert recorded[9:] == [tensor, 16, 32, 32, 1, True, 16, 32, 32, 1, -20, 108]
+
+
 def test_export_path_is_lazy_and_cached(policy, monkeypatch):
     from triton.backends.ascend import driver
     calls = []

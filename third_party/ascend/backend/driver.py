@@ -213,10 +213,12 @@ class NPULauncher(object):
         constants = {key_index(key) for key in getattr(src, "constants", {})}
         npu_utils = NPUUtils()
         self.launch_spec = make_launch_spec(metadata, npu_utils)
-        self._argument_types = argument_types(self.signature, constants)
+        bounds_contract = getattr(metadata, "discrete_mask_allocation_bounds", None)
+        self.allocation_bound_count = int(bounds_contract["pointer_arg_count"]) if bounds_contract else 0
+        self._argument_types = argument_types(self.signature, constants, self.allocation_bound_count)
         runtime, self._runtime_path = get_runtime(npu_utils.get_so_path(), metadata.debug)
         native = runtime.create_launcher(self.launch_spec.as_dict(), self._argument_types)
-        self.launch = wrap_handle_tensordesc(native, self.signature)
+        self.launch = wrap_handle_tensordesc(native, self.signature, self.allocation_bound_count)
         self._so_launcher_path = None
 
     def _make_launcher_stub_path(self):

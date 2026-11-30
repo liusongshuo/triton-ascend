@@ -1,5 +1,6 @@
 add_triton_library(DiscreteMaskAccessConversion
   DiscreteMaskAccessConversionPass.cpp
+  DiscreteMaskAllocationBoundsPass.cpp
 
   DEPENDS
   DiscreteMaskAccessConversionPassIncGen

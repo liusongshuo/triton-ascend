@@ -1,9 +1,19 @@
 // RUN: triton-opt --discrete-mask-access-conversion --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: tt.func @discrete_load
-// CHECK: %[[loaded_value:.*]] = tt.load %[[load_ptr:.*]]
-// CHECK: %[[value:.*]] = arith.select %[[mask:.*]], %[[loaded_value]], %[[other:.*]]
-// CHECK: tt.store %[[store_ptr:.*]], %[[value]]
+// CHECK-NOT: arith.select
+// CHECK: %[[MASK_TENSOR:.*]] = arith.extui {{.*}} : tensor<1024xi1> to tensor<1024xi8>
+// CHECK: scf.for
+// CHECK: %[[MASK_LANE:.*]] = tensor.extract %[[MASK_TENSOR]]{{.*}} : tensor<1024xi8>
+// CHECK: %[[MASK:.*]] = arith.cmpi ne, %[[MASK_LANE]], {{.*}} : i8
+// CHECK: %[[PTR:.*]] = tt.addptr %arg0, {{.*}} : !tt.ptr<i32>, i64
+// CHECK: %[[VALUE:.*]] = scf.if %[[MASK]] -> (i32) {
+// CHECK: tt.load %[[PTR]] : !tt.ptr<i32>
+// CHECK: } else {
+// CHECK: scf.yield %{{.*}} : i32
+// CHECK: }
+// CHECK: tensor.insert %[[VALUE]]
+// CHECK: tt.store %{{.*}}, %{{.*}} : tensor<1024x!tt.ptr<i32>>
 tt.func @discrete_load(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
   %cst = arith.constant dense<0> : tensor<1024xi32>
   %cst_0 = arith.constant dense<200> : tensor<1024xi32>
@@ -22,10 +32,19 @@ tt.func @discrete_load(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
 }
 
 // CHECK-LABEL: tt.func @discrete_load_without_other
-// CHECK: %[[other:.*]] = arith.constant dense<0>
-// CHECK: %[[loaded_value:.*]] = tt.load %[[load_ptr:.*]]
-// CHECK: %[[value:.*]] = arith.select %[[mask:.*]], %[[loaded_value]], %[[other]]
-// CHECK: tt.store %[[store_ptr:.*]], %[[value]]
+// CHECK-NOT: arith.select
+// CHECK: %[[MASK_TENSOR:.*]] = arith.extui {{.*}} : tensor<1024xi1> to tensor<1024xi8>
+// CHECK: scf.for
+// CHECK: %[[MASK_LANE:.*]] = tensor.extract %[[MASK_TENSOR]]{{.*}} : tensor<1024xi8>
+// CHECK: %[[MASK:.*]] = arith.cmpi ne, %[[MASK_LANE]], {{.*}} : i8
+// CHECK: %[[PTR:.*]] = tt.addptr %arg0, {{.*}} : !tt.ptr<i32>, i64
+// CHECK: %[[VALUE:.*]] = scf.if %[[MASK]] -> (i32) {
+// CHECK: tt.load %[[PTR]] : !tt.ptr<i32>
+// CHECK: } else {
+// CHECK: scf.yield %{{.*}} : i32
+// CHECK: }
+// CHECK: tensor.insert %[[VALUE]]
+// CHECK: tt.store %{{.*}}, %{{.*}} : tensor<1024x!tt.ptr<i32>>
 tt.func @discrete_load_without_other(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
   %cst = arith.constant dense<0> : tensor<1024xi32>
   %cst_0 = arith.constant dense<200> : tensor<1024xi32>
@@ -44,10 +63,20 @@ tt.func @discrete_load_without_other(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
 }
 
 // CHECK-LABEL: tt.func @discrete_store
-// CHECK: %[[loaded_value:.*]] = tt.load %[[load_ptr:.*]] : tensor<1024x!tt.ptr<i32>>
-// CHECK: %[[origin_value:.*]] = tt.load %[[store_ptr:.*]] : tensor<1024x!tt.ptr<i32>>
-// CHECK: %[[store_value:.*]] = arith.select %[[mask:.*]], %[[loaded_value]], %[[origin_value]]
-// CHECK: tt.store %[[store_ptr]], %[[store_value]]
+// CHECK-NOT: arith.select
+// CHECK: %[[VALUE:.*]] = tt.load {{.*}} : tensor<1024x!tt.ptr<i32>>
+// CHECK: %[[MASK_TENSOR:.*]] = arith.extui {{.*}} : tensor<1024xi1> to tensor<1024xi8>
+// CHECK: scf.for
+// CHECK: %[[MASK_LANE:.*]] = tensor.extract %[[MASK_TENSOR]]{{.*}} : tensor<1024xi8>
+// CHECK: %[[MASK:.*]] = arith.cmpi ne, %[[MASK_LANE]], {{.*}} : i8
+// CHECK: %[[PTR:.*]] = tt.addptr %arg1, {{.*}} : !tt.ptr<i32>, i64
+// CHECK: %[[LANE:.*]] = tensor.extract %[[VALUE]]
+// CHECK: scf.if %[[MASK]] {
+// CHECK: tt.store %[[PTR]], %[[LANE]] : !tt.ptr<i32>
+// CHECK: }
+// CHECK-NOT: sync_block_lock
+// CHECK-NOT: tt.load %arg1
+// CHECK: tt.return
 tt.func @discrete_store(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>) {
   %cst = arith.constant dense<0> : tensor<1024xi32>
   %cst_0 = arith.constant dense<200> : tensor<1024xi32>

@@ -447,7 +447,50 @@ template <>
 void BubbleUpExtract<tensor::ExtractSliceOp>::bubbleUpOperation(
     tensor::ExtractSliceOp op, triton::MakeRangeOp parentOp, Location loc,
     PatternRewriter &rewriter) const {
-  auto resultType = cast<RankedTensorType>(parentOp.getResult().getType());
+  auto resultType = cast<RankedTensorType>(op.getResult().getType());
+  if (resultType.getRank() == 1 && resultType.getDimSize(0) > 1) {
+    // A vector slice of make_range is a contiguous range, not a broadcast of
+    // its first element. Keep the per-lane increment so later addptr lowering
+    // does not collapse the access to a single scalar address.
+    int64_t size = resultType.getDimSize(0);
+    Value range = rewriter.create<triton::MakeRangeOp>(
+        loc, RankedTensorType::get({size}, rewriter.getI32Type()), 0,
+        static_cast<int32_t>(size));
+
+    auto strides = op.getMixedStrides();
+    auto constantStride = getConstantIntValue(strides[0]);
+    if (!constantStride || constantStride.value() != 1) {
+      Value stride =
+          getValueOrCreateConstantIndexOp(rewriter, loc, strides[0]);
+      stride =
+          rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(),
+                                              stride);
+      Value strideSplat = rewriter.create<triton::SplatOp>(
+          loc, RankedTensorType::get({size}, rewriter.getI32Type()), stride);
+      range = rewriter.create<arith::MulIOp>(loc, range, strideSplat);
+    }
+
+    Value offset =
+        getValueOrCreateConstantIndexOp(rewriter, loc, op.getMixedOffsets()[0]);
+    int64_t start = parentOp.getStartAttr().getInt();
+    if (start != 0) {
+      Value startValue =
+          rewriter.create<arith::ConstantIndexOp>(loc, start);
+      offset = rewriter.create<arith::AddIOp>(loc, offset, startValue);
+    }
+    auto constantOffset = getConstantIntValue(offset);
+    if (!constantOffset || constantOffset.value() != 0) {
+      offset = rewriter.create<arith::IndexCastOp>(
+          loc, rewriter.getI32Type(), offset);
+      Value offsetSplat = rewriter.create<triton::SplatOp>(
+          loc, RankedTensorType::get({size}, rewriter.getI32Type()), offset);
+      range = rewriter.create<arith::AddIOp>(loc, range, offsetSplat);
+    }
+    rewriter.replaceOp(op, range);
+    return;
+  }
+
+  resultType = cast<RankedTensorType>(parentOp.getResult().getType());
   auto idxOfr = op.getMixedOffsets()[0];
   Value idx = getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), idxOfr);
   idx = rewriter.create<arith::IndexCastOp>(op.getLoc(),

@@ -232,7 +232,7 @@ def _expand_signature(sig, constants=(), path=()):
     return [sig]
 
 
-def argument_types(signature, constants=()):
+def argument_types(signature, constants=(), allocation_bound_count=0):
     # Constants refer to original argument paths, before descriptor expansion
     # and tuple flattening. They can fold values whose signature remains typed.
     constant_paths = {key if isinstance(key, tuple) else (key, ) for key in constants}
@@ -243,6 +243,7 @@ def argument_types(signature, constants=()):
                 result.append((POINTER, utils.convert_sigtype_to_int(ty[1:].removeprefix("k"))))
             else:
                 result.append((_KINDS[ty], -1))
+    result.extend([(I64, -1)] * (2 * allocation_bound_count))
     return result
 
 
@@ -250,9 +251,49 @@ def make_tensordesc_arg(arg):
     return [arg.base, *arg.shape, *arg.strides, arg.padding == "nan", *arg.shape, *arg.strides]
 
 
-def wrap_handle_tensordesc(launcher, signature):
+ALLOCATION_BOUNDS_UNKNOWN = (1, 0)
+
+
+def tensor_allocation_bounds(value):
+    """Return [lower, upper) byte bounds relative to ``value.data_ptr()``.
+
+    The logical tensor extent is deliberately not used here: masked-out lanes
+    are exactly the lanes that may sit beyond numel()/shape.  A view has a
+    negative lower bound because data_ptr() points into the middle of its
+    backing storage.
+    """
+    if value is not None and value.__class__.__name__ == "TensorDescriptor":
+        value = getattr(value, "base", None)
+    try:
+        storage = value.untyped_storage()
+        storage_start = int(storage.data_ptr())
+        storage_nbytes = int(storage.nbytes())
+        data_ptr = int(value.data_ptr())
+    except Exception:
+        return ALLOCATION_BOUNDS_UNKNOWN
+    lower = storage_start - data_ptr
+    upper = storage_start + storage_nbytes - data_ptr
+    if upper < lower:
+        return ALLOCATION_BOUNDS_UNKNOWN
+    return lower, upper
+
+
+def _collect_pointer_bounds(sig, arg):
+    if isinstance(sig, tuple):
+        if not isinstance(arg, (tuple, list)) or len(arg) != len(sig):
+            raise TypeError("Tuple argument does not match launcher signature")
+        return [bounds for child, value in zip(sig, arg) for bounds in _collect_pointer_bounds(child, value)]
+    if sig.startswith("tensordesc"):
+        return [tensor_allocation_bounds(arg.base)]
+    if sig.startswith("*"):
+        return [tensor_allocation_bounds(arg)]
+    return []
+
+
+def wrap_handle_tensordesc(launcher, signature, allocation_bound_count=0):
     signatures = tuple(signature.values())
-    if not any(isinstance(sig, tuple) or sig.startswith("tensordesc") for sig in signatures):
+    if allocation_bound_count == 0 and not any(
+            isinstance(sig, tuple) or sig.startswith("tensordesc") for sig in signatures):
         return launcher
 
     def expand(sig, arg):
@@ -268,6 +309,13 @@ def wrap_handle_tensordesc(launcher, signature):
         if len(args) != 9 + len(signatures):
             raise TypeError(f"launch expects {9 + len(signatures)} arguments, got {len(args)}")
         flattened = [item for sig, value in zip(signatures, args[9:]) for item in expand(sig, value)]
+        if allocation_bound_count:
+            bounds = [item for sig, value in zip(signatures, args[9:]) for item in _collect_pointer_bounds(sig, value)]
+            if len(bounds) != allocation_bound_count:
+                raise RuntimeError(
+                    f"kernel expects allocation bounds for {allocation_bound_count} pointer arguments, "
+                    f"but launcher found {len(bounds)}")
+            flattened.extend(coordinate for bound in bounds for coordinate in bound)
         return launcher(*args[:9], *flattened)
 
     return wrapped

@@ -618,6 +618,13 @@ void init_ascend_ir(py::module &&m) {
     }
     return py::cast(ret.getInt());
   });
+  m.def("get_string_attr", [](OpState &op, std::string &name) -> py::object {
+    auto ret = op->getAttrOfType<StringAttr>(name);
+    if (!ret) {
+      return py::none();
+    }
+    return py::cast(ret.getValue().str());
+  });
   m.def("get_program_grid_transforms", [](OpState &op) -> py::object {
     Attribute attribute =
         op->getAttr(mlir::triton::cfg::kProgramGridTransformsAttr);

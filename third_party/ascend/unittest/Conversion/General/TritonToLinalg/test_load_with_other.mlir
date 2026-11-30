@@ -136,13 +136,22 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // -----
 
 // Case 4: discrete mask (offs % 2 == 0) + other = prior tensor.
-// discrete-mask-access-conversion already rewrites to full load + arith.select.
+// discrete-mask-access-conversion rewrites this to a guarded per-lane load, so
+// a false lane reads neither the input pointer nor the other tensor.
 // CHECK-LABEL: func.func @load_other_tensor_discrete_mask
 // CHECK: memref.copy
 // CHECK: %[[OTHER:.*]] = bufferization.to_tensor
-// CHECK: memref.copy
-// CHECK: %[[LOADED:.*]] = bufferization.to_tensor
-// CHECK: arith.select {{.*}}, %[[LOADED]], %[[OTHER]]
+// CHECK: %[[MASK_TENSOR:.*]] = arith.extui {{.*}} : tensor<128xi1> to tensor<128xi8>
+// CHECK: scf.for
+// CHECK: %[[MASK_LANE:.*]] = tensor.extract %[[MASK_TENSOR]]{{.*}} : tensor<128xi8>
+// CHECK: %[[MASK:.*]] = arith.cmpi ne, %[[MASK_LANE]], {{.*}} : i8
+// CHECK: %[[OTHER_LANE:.*]] = tensor.extract %[[OTHER]]
+// CHECK: %[[VALUE:.*]] = scf.if %[[MASK]] -> (f32) {
+// CHECK: memref.load
+// CHECK: } else {
+// CHECK: scf.yield %[[OTHER_LANE]] : f32
+// CHECK: }
+// CHECK: tensor.insert %[[VALUE]]
 // CHECK-NOT: tensor.insert_slice
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {

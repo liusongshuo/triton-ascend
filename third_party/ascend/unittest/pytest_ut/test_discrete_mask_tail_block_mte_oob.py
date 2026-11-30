@@ -81,6 +81,23 @@ def cont_disc_oob_inplace_2d_kernel(
     tl.store(ptr_2d, data, mask=row_boundary[:, None])
 
 
+@triton.jit
+def pure_disc_oob_inplace_1d_kernel(
+    ptr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK)
+    # Multiplication keeps this mask out of MaskState's continuous analysis, so
+    # it lowers as a *pure* discrete mask and selects the first BLOCK/4 lanes.
+    mask = (offs * 4) < BLOCK
+
+    # Before fix: the discrete fallback copies all BLOCK elements (full-block
+    # load/RMW), reading past the segment boundary.
+    # After fix:  only the masked-in lanes are accessed per lane → no OOB.
+    data = tl.load(ptr + offs, mask=mask, other=0.0)
+    tl.store(ptr + offs, data, mask=mask)
+
+
 # =============================================================================
 # Memory setup helper
 # =============================================================================
@@ -236,3 +253,91 @@ def test_mte_segment_boundary_oob(BLOCK_M, BLOCK_N, M):
             del t
         torch.npu.empty_cache()
         print("[mte] Memory released.")
+
+
+@pytest.mark.parametrize("BLOCK", [
+    8192,
+])
+def test_mte_segment_boundary_pure_discrete(BLOCK):
+    """Regression: pure discrete mask load/store causes OOB on a tail block.
+
+    The tensor only contains the masked-in quarter of the block (BLOCK/4
+    elements) and is placed at the segment tail.  Before the fix the discrete
+    fallback does a full-block load plus a full-block read-modify-write store,
+    touching BLOCK elements and crossing the segment boundary → MTE.  After the
+    fix each access is guarded per lane, so only the in-bounds quarter is
+    touched.
+
+    Test outcome:
+    - Before fix: RuntimeError (MTE OOB) — the test would fail.
+    - After fix:  no exception and the tensor is unchanged — the test passes.
+    """
+    dtype = torch.float16
+    device = 'npu'
+    elem_size = 2  # float16
+
+    valid_elems = BLOCK // 4  # lanes selected by (offs * 4) < BLOCK
+    in_bytes = valid_elems * elem_size  # 4096 bytes
+    oob_bytes = (BLOCK - valid_elems) * elem_size  # 12288 bytes
+    # TARGET_FREE: midpoint between in_bytes and oob_bytes so that in_tensor
+    # fits while the gap stays smaller than the unfixed access size.
+    target_free = (in_bytes + oob_bytes) // 2  # 8192 bytes
+    chunk_max_bytes = 512 * 1024  # 512 KB
+
+    print(f"\n[mte-pure-disc] BLOCK={BLOCK}  valid={valid_elems}")
+    print(f"[mte-pure-disc] in_bytes    = {in_bytes} bytes")
+    print(f"[mte-pure-disc] oob_bytes   = {oob_bytes} bytes  (unfixed full-block access)")
+    print(f"[mte-pure-disc] target_free = {target_free} bytes")
+
+    torch.npu.empty_cache()
+
+    pre_fillers = []
+    in_tensor = None
+
+    try:
+        pre_fillers, pool_free_after_fill, _ = _fill_segment_to_boundary(dtype, device, in_bytes, target_free,
+                                                                         chunk_max_bytes)
+    except Exception as exc:
+        torch.npu.empty_cache()
+        pytest.skip(f"Memory layout setup failed (allocator behaviour may differ): {exc}")
+
+    if not (in_bytes <= pool_free_after_fill <= target_free):
+        for t in reversed(pre_fillers):
+            del t
+        torch.npu.empty_cache()
+        pytest.skip(f"pre_fill did not reach target range [{in_bytes}, {target_free}] bytes; "
+                    f"got {pool_free_after_fill} bytes.  "
+                    f"Skipping MTE check (NPU allocator behaviour may differ).")
+
+    try:
+        # Allocate only the masked-in elements; the tail of the block is OOB.
+        in_tensor = torch.ones(valid_elems, dtype=dtype, device=device)
+
+        gap = torch.npu.memory_reserved(0) - torch.npu.memory_allocated(0)
+        print(f"\n[mte-pure-disc] in_tensor = [{in_tensor.data_ptr():#x}, "
+              f"{in_tensor.data_ptr() + in_bytes:#x})")
+        print(f"[mte-pure-disc] gap = {gap} bytes  (in_tensor end → segment end)")
+
+        if oob_bytes <= gap:
+            pytest.skip(f"gap ({gap} bytes) >= oob_bytes ({oob_bytes} bytes): "
+                        f"OOB would not cross the segment boundary.  "
+                        f"Skipping MTE check.")
+        print(f"[mte-pure-disc] oob_bytes({oob_bytes} B) > gap({gap} B) → MTE expected if unfixed ✓")
+
+        pure_disc_oob_inplace_1d_kernel[(1, )](in_tensor, BLOCK=BLOCK)
+        torch.npu.synchronize()
+
+        assert bool(torch.all(in_tensor == 1).item()), "masked-in lanes were modified unexpectedly"
+        print("[mte-pure-disc] PASSED: per-lane guarded access, no OOB.")
+
+    except RuntimeError as exc:
+        pytest.fail(f"MTE OOB triggered — DiscreteMaskAccessConversionPass fix "
+                    f"may not be applied or is incomplete.\nError: {exc}")
+
+    finally:
+        if in_tensor is not None:
+            del in_tensor
+        for t in reversed(pre_fillers):
+            del t
+        torch.npu.empty_cache()
+        print("[mte-pure-disc] Memory released.")
