@@ -967,12 +967,17 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
     os << "compileMode: " << static_cast<int>(unstructureCompileMode) << "\n";
   });
 
+  // A continuous mask does not imply a contiguous access. When the scattered
+  // extent outweighs the contiguous tail (e.g. a table-driven row gather), the
+  // indirect template is still the right lowering even if the trailing run is
+  // >= 64 bytes; otherwise the access falls back to the scalar loop path.
+  bool gatherDominated = discreteSize > continuousSize;
   bool templateIndirectFastPathEnabled =
       compileOn91095Flag &&
       triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
       ((!axisDiscreteMask && !isStructured() &&
-        continuousSize < 64) || // cont mask
-       (axisDiscreteMask && discreteSize > continuousSize) ||
+        (continuousSize < 64 || gatherDominated)) || // cont mask
+       (axisDiscreteMask && gatherDominated) ||
        mixCompileDiscreteMask);
   bool rankWithinIndirectLoadStoreFastPathLimit = resultShape.size() <= 5;
   if (templateIndirectFastPathEnabled &&
