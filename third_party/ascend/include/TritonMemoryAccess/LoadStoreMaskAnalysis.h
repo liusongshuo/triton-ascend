@@ -268,7 +268,15 @@ struct MaskDecomposition {
 
 MaskDecomposition decomposeAndMask(Operation *op, Value mask,
                                    const Location &loc,
-                                   PatternRewriter &rewriter);
+                                   PatternRewriter &rewriter,
+                                   bool structuralAxisDiscrete = false);
+
+// True when mask is an AND of two broadcasts:
+//   broadcast along the contiguous (last) axis, e.g. [R, 1] -> [R, C], and
+//   broadcast along the outer axis, e.g. [1, C] -> [R, C].
+// Unlike isAxisDiscreteMask, this is a purely structural check and does not
+// depend on either side failing MaskState::parse.
+bool isAxisDiscreteBroadcastMask(Value mask);
 
 std::optional<MaskState> runMaskAnalysis(Operation *op, OpBuilder &builder);
 

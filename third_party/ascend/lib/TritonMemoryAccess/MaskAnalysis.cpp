@@ -1270,12 +1270,57 @@ static void collectAndLeaves(Value mask, SmallVectorImpl<Value> &leaves,
   }
 }
 
+// Broadcast expanded along the innermost (contiguous) axis: [R, 1] -> [R, C].
+// Such a predicate is constant along the contiguous axis and therefore acts as
+// the discrete (row) part of the mask.
+static bool isBroadcastAlongContiguousAxis(Value value) {
+  auto broadcast = value.getDefiningOp<triton::BroadcastOp>();
+  if (!broadcast)
+    return false;
+  auto srcType = dyn_cast<RankedTensorType>(broadcast.getSrc().getType());
+  auto dstType = dyn_cast<RankedTensorType>(value.getType());
+  if (!srcType || !dstType || srcType.getRank() != 2 ||
+      dstType.getRank() != 2)
+    return false;
+  ArrayRef<int64_t> srcShape = srcType.getShape();
+  ArrayRef<int64_t> dstShape = dstType.getShape();
+  return srcShape[1] == 1 && dstShape[1] > 1 && srcShape[0] == dstShape[0];
+}
+
+// Broadcast expanded along the outer axis: [1, C] -> [R, C].
+static bool isBroadcastAlongOuterAxis(Value value) {
+  auto broadcast = value.getDefiningOp<triton::BroadcastOp>();
+  if (!broadcast)
+    return false;
+  auto srcType = dyn_cast<RankedTensorType>(broadcast.getSrc().getType());
+  auto dstType = dyn_cast<RankedTensorType>(value.getType());
+  if (!srcType || !dstType || srcType.getRank() != 2 ||
+      dstType.getRank() != 2)
+    return false;
+  ArrayRef<int64_t> srcShape = srcType.getShape();
+  ArrayRef<int64_t> dstShape = dstType.getShape();
+  return srcShape[0] == 1 && dstShape[0] > 1 && srcShape[1] == dstShape[1];
+}
+
+bool isAxisDiscreteBroadcastMask(Value mask) {
+  auto andOp = mask ? mask.getDefiningOp<arith::AndIOp>() : nullptr;
+  if (!andOp)
+    return false;
+  return (isBroadcastAlongContiguousAxis(andOp.getLhs()) &&
+          isBroadcastAlongOuterAxis(andOp.getRhs())) ||
+         (isBroadcastAlongOuterAxis(andOp.getLhs()) &&
+          isBroadcastAlongContiguousAxis(andOp.getRhs()));
+}
+
 // Decompose an AND-tree mask into its continuous and discrete leaf components
 // so that we can use contMask to bound GM accesses while discMask still drives
-// the per-element selection.
+// the per-element selection. With structuralAxisDiscrete, a leaf broadcast
+// along the contiguous axis is classified as discrete even when MaskState can
+// analyze it as a rectangle (the case that parse-asymmetry misses).
 MaskDecomposition decomposeAndMask(Operation *op, Value mask,
                                    const Location &loc,
-                                   PatternRewriter &rewriter) {
+                                   PatternRewriter &rewriter,
+                                   bool structuralAxisDiscrete) {
   SmallVector<Value> leaves;
   collectAndLeaves(mask, leaves, loc, rewriter);
 
@@ -1283,6 +1328,10 @@ MaskDecomposition decomposeAndMask(Operation *op, Value mask,
   SmallVector<Value> discLeaves;
 
   for (Value leaf : leaves) {
+    if (structuralAxisDiscrete && isBroadcastAlongContiguousAxis(leaf)) {
+      discLeaves.push_back(leaf);
+      continue;
+    }
     MaskState st;
     if (st.parse(leaf, loc, rewriter).succeeded()) {
       if (st.isMask())

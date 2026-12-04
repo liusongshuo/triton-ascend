@@ -733,13 +733,15 @@ UnstructuredMemAccessConverter<triton::LoadOp>::splatAndLoadScenario<
   return success();
 }
 
-static triton::LoadOp rewriteSimdDiscreteMaskLoad(triton::LoadOp op,
-                                                  PatternRewriter &rewriter) {
+static triton::LoadOp rewriteSimdDiscreteMaskLoad(
+    triton::LoadOp op, PatternRewriter &rewriter,
+    bool structuralAxisDiscrete = false) {
   auto loc = op.getLoc();
   auto ptr = op.getPtr();
   auto mask = op.getMask();
   auto other = op.getOther();
-  auto [contMask, discMask] = decomposeAndMask(op, mask, loc, rewriter);
+  auto [contMask, discMask] =
+      decomposeAndMask(op, mask, loc, rewriter, structuralAxisDiscrete);
   if (!other) {
     FailureOr<Value> constant = specializeTypelessValueToConstant(
         TypelessValue::Zero, ptr.getType(), loc, rewriter);
@@ -886,6 +888,18 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if (checkUnstructureAnnotated(op, rewriter))
     llvm::fill(structuredAxes, false);
 
+  // A fully analyzable mask can still be structurally axis-discrete, e.g.
+  // m_q[:, None] & m_d[None, :] once division-mask analysis can parse m_q.
+  // Keep such a load on the SIMD decomposition instead of letting the row
+  // predicate become a runtime loop bound.
+  bool structuralAxisDiscrete = false;
+  if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
+    auto shape = ptrType.getShape();
+    structuralAxisDiscrete =
+        !isStructured() && ptrType.getRank() == 2 && shape[0] > 1 &&
+        shape[1] > 1 && isAxisDiscreteBroadcastMask(op.getMask());
+  }
+
   bool maskRewritten = false;
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     if (simdDiscreteMask || (axisDiscreteMask && isStructured())) {
@@ -975,7 +989,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   bool templateIndirectFastPathEnabled =
       compileOn91095Flag &&
       triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
-      ((!axisDiscreteMask && !isStructured() &&
+      ((!axisDiscreteMask && !structuralAxisDiscrete && !isStructured() &&
         (continuousSize < 64 || gatherDominated)) || // cont mask
        (axisDiscreteMask && gatherDominated) ||
        mixCompileDiscreteMask);
@@ -989,8 +1003,10 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   // A rejected SIMT load still needs its continuous mask to bound fallback
   // accesses. Continue lowering the replacement load in this rewrite.
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
-    if (axisDiscreteMask && !maskRewritten) {
-      op = rewriteSimdDiscreteMaskLoad(op, rewriter);
+    bool structuralSimd = structuralAxisDiscrete && !gatherDominated;
+    if ((axisDiscreteMask && !maskRewritten) || structuralSimd) {
+      op = rewriteSimdDiscreteMaskLoad(op, rewriter,
+                                       /*structuralAxisDiscrete=*/structuralSimd);
       rewriter.setInsertionPoint(op);
       mstate = runMaskAnalysis(op, rewriter);
       isLoadLike = !op->use_empty();
