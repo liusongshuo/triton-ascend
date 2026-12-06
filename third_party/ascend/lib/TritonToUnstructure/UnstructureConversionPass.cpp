@@ -971,7 +971,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
       compileOn91095Flag &&
       triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
       ((!axisDiscreteMask && !isStructured() &&
-        continuousSize < 64) || // cont mask
+        continuousSize <= 128) || // cont mask
        (axisDiscreteMask && discreteSize > continuousSize) ||
        mixCompileDiscreteMask);
   bool rankWithinIndirectLoadStoreFastPathLimit = resultShape.size() <= 5;
