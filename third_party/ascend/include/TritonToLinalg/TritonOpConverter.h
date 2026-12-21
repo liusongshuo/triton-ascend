@@ -268,7 +268,11 @@ public:
            "Expected reduction axis is within operand's rank");
 
     auto realReductionOps = this->getRealReductionOps(op);
-    if (realReductionOps.size() == 1) {
+    // convertToTargetOp only handles a single-input, single-result reduction.
+    // A multi-result reduction may have a single live combiner op (for example
+    // a pass-through result that directly returns a block argument), so it must
+    // still go through the extended path.
+    if (realReductionOps.size() == 1 && op.getNumResults() == 1) {
       return this->convertToTargetOp(op, adaptor, rewriter);
     }
     return this->convertToTargetOpExtended(op, adaptor, rewriter);

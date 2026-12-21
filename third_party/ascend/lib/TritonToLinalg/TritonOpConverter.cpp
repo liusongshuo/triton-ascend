@@ -1531,73 +1531,190 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
   auto operands = adaptor.getOperands();
 
   // BiShengIR's VReduce lowering only supports a single value input (or a
-  // value/index pair).  A multi-input `tt.reduce`, such as Welford's
-  // (mean, count, m2) reduction, cannot be represented by that VReduceOp.
-  // Keep the current reduction body, but lower the static rank-1 scalar case
-  // to an explicit scalar loop so it never reaches the variadic VReduce path.
-  if (operands.size() > 2) {
+  // value/index pair). A multi-input `tt.reduce`, such as Welford's
+  // (mean, count, m2) reduction, or a generic two-result reduce whose body is
+  // not argmin/argmax, cannot be represented by that VReduceOp. Keep the
+  // current reduction body, but lower static multi-input reductions for any
+  // rank/axis to explicit scalar loops so they never reach the variadic
+  // VReduce path.
+  auto params = getReduceWithIndexParams(op);
+  const bool isValueIndexReduce =
+      succeeded(params) &&
+      params->withIndexType != ReduceWithIndexType::None;
+  if (operands.size() > 1 && !isValueIndexReduce) {
     auto inputType = dyn_cast<RankedTensorType>(operands.front().getType());
-    if (!inputType || inputType.getRank() != 1 || adaptor.getAxis() != 0 ||
-        ShapedType::isDynamic(inputType.getShape()[0]) ||
-        inputType.getShape()[0] < 1) {
+    if (!inputType) {
       return rewriter.notifyMatchFailure(
-          op, "multi-input reduce fallback requires static rank-1 axis-0 "
-              "inputs");
+          op, "multi-input reduce fallback requires ranked tensor inputs");
+    }
+    const int64_t rank = inputType.getRank();
+    const int64_t axis = adaptor.getAxis();
+    const ArrayRef<int64_t> inputShape = inputType.getShape();
+    if (rank < 1 || axis < 0 || axis >= rank ||
+        llvm::any_of(inputShape, [](int64_t dim) {
+          return ShapedType::isDynamic(dim) || dim < 1;
+        })) {
+      return rewriter.notifyMatchFailure(
+          op, "multi-input reduce fallback requires static non-empty inputs");
     }
     if (op.getResult().size() != operands.size()) {
       return rewriter.notifyMatchFailure(
           op, "multi-input reduce results do not match input count");
     }
 
+    SmallVector<int64_t> resultShape;
+    resultShape.reserve(rank - 1);
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      if (dim != axis)
+        resultShape.push_back(inputShape[dim]);
+    }
     for (auto [i, operand] : llvm::enumerate(operands)) {
       auto operandType = dyn_cast<RankedTensorType>(operand.getType());
-      if (!operandType || operandType.getShape() != inputType.getShape() ||
-          op.getResult()[i].getType() != operandType.getElementType()) {
+      if (!operandType || operandType.getShape() != inputShape) {
         return rewriter.notifyMatchFailure(
-            op, "multi-input reduce fallback requires matching scalar "
-                "results");
+            op, "multi-input reduce fallback requires matching input shapes");
+      }
+      Type resultType = op.getResult()[i].getType();
+      if (resultShape.empty()) {
+        if (resultType != operandType.getElementType()) {
+          return rewriter.notifyMatchFailure(
+              op, "multi-input reduce fallback requires matching scalar "
+                  "results");
+        }
+      } else {
+        auto rankedResultType = dyn_cast<RankedTensorType>(resultType);
+        if (!rankedResultType ||
+            rankedResultType.getShape() != ArrayRef<int64_t>(resultShape) ||
+            rankedResultType.getElementType() !=
+                operandType.getElementType()) {
+          return rewriter.notifyMatchFailure(
+              op, "multi-input reduce fallback requires matching tensor "
+                  "results");
+        }
       }
     }
 
-    auto reduceBlock = op.getBody();
-    if (reduceBlock->getNumArguments() != 2 * operands.size() ||
-        reduceBlock->getTerminator()->getNumOperands() != operands.size()) {
+    Block *reduceBlock = op.getBody();
+    const unsigned numOperands = operands.size();
+    if (reduceBlock->getNumArguments() != 2 * numOperands ||
+        reduceBlock->getTerminator()->getNumOperands() != numOperands) {
       return rewriter.notifyMatchFailure(
           op, "unexpected multi-input reduce combine region");
     }
 
     Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
     Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-    Value upper =
-        rewriter.create<arith::ConstantIndexOp>(loc, inputType.getShape()[0]);
-    SmallVector<Value> initialValues;
-    initialValues.reserve(operands.size());
-    for (Value operand : operands)
-      initialValues.push_back(
-          rewriter.create<tensor::ExtractOp>(loc, operand, zero));
+    Value axisExtent =
+        rewriter.create<arith::ConstantIndexOp>(loc, inputShape[axis]);
 
-    auto loop = rewriter.create<scf::ForOp>(
-        loc, one, upper, one, initialValues,
-        [&](OpBuilder &builder, Location loopLoc, Value inductionVar,
-            ValueRange iterArgs) {
-          IRMapping mapping;
-          for (auto [i, operand] : llvm::enumerate(operands)) {
-            Value current = builder.create<tensor::ExtractOp>(loopLoc, operand,
-                                                              inductionVar);
-            mapping.map(reduceBlock->getArgument(i), current);
-            mapping.map(reduceBlock->getArgument(i + operands.size()),
-                        iterArgs[i]);
+    // Reduce one output element: initialize the accumulators with the axis-0
+    // slice and fold over the remaining indices in [1, axisExtent).
+    auto emitReduction =
+        [&](OpBuilder &builder, ArrayRef<Value> outputIndices) {
+          SmallVector<Value> initialValues;
+          initialValues.reserve(numOperands);
+          SmallVector<Value> fullIndices(rank);
+          unsigned nextOutputDim = 0;
+          for (int64_t dim = 0; dim < rank; ++dim) {
+            if (dim == axis)
+              fullIndices[dim] = zero;
+            else
+              fullIndices[dim] = outputIndices[nextOutputDim++];
           }
-          for (Operation &innerOp : reduceBlock->without_terminator())
-            builder.clone(innerOp, mapping);
+          for (Value operand : operands) {
+            initialValues.push_back(builder.create<tensor::ExtractOp>(
+                loc, operand, fullIndices));
+          }
 
-          SmallVector<Value> yielded;
-          yielded.reserve(operands.size());
-          for (Value value : reduceBlock->getTerminator()->getOperands())
-            yielded.push_back(mapping.lookup(value));
-          builder.create<scf::YieldOp>(loopLoc, yielded);
-        });
-    rewriter.replaceOp(op, loop.getResults());
+          auto loop = builder.create<scf::ForOp>(
+              loc, one, axisExtent, one, initialValues,
+              [&](OpBuilder &loopBuilder, Location loopLoc, Value inductionVar,
+                  ValueRange iterArgs) {
+                fullIndices[axis] = inductionVar;
+                SmallVector<Value> currentValues;
+                currentValues.reserve(numOperands);
+                for (Value operand : operands) {
+                  currentValues.push_back(loopBuilder.create<tensor::ExtractOp>(
+                      loopLoc, operand, fullIndices));
+                }
+
+                // Triton's combine region takes the accumulated values in the
+                // first half and the newly loaded element in the second half.
+                IRMapping mapping;
+                for (unsigned i = 0; i < numOperands; ++i) {
+                  mapping.map(reduceBlock->getArgument(i), iterArgs[i]);
+                  mapping.map(reduceBlock->getArgument(numOperands + i),
+                              currentValues[i]);
+                }
+                for (Operation &innerOp : reduceBlock->without_terminator())
+                  loopBuilder.clone(innerOp, mapping);
+
+                SmallVector<Value> yielded;
+                yielded.reserve(numOperands);
+                for (Value value : reduceBlock->getTerminator()->getOperands())
+                  yielded.push_back(mapping.lookup(value));
+                loopBuilder.create<scf::YieldOp>(loopLoc, yielded);
+              });
+          return SmallVector<Value>(loop.getResults().begin(),
+                                    loop.getResults().end());
+        };
+
+    // Carry the result tensors through nested loops over the non-reduced
+    // dimensions and insert each reduced scalar at its output coordinate.
+    SmallVector<Value> resultTensors;
+    if (!resultShape.empty()) {
+      resultTensors.reserve(numOperands);
+      for (unsigned i = 0; i < numOperands; ++i) {
+        auto resultType = cast<RankedTensorType>(op.getResult()[i].getType());
+        resultTensors.push_back(rewriter.create<tensor::EmptyOp>(
+            loc, resultType.getShape(), resultType.getElementType()));
+      }
+    }
+    SmallVector<int64_t> nonReducedDims;
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      if (dim != axis)
+        nonReducedDims.push_back(dim);
+    }
+
+    auto buildLoops = [&](auto &&self, OpBuilder &builder, unsigned dimPos,
+                          SmallVector<Value> outputIndices,
+                          SmallVector<Value> currentResults)
+        -> SmallVector<Value> {
+      if (dimPos == nonReducedDims.size()) {
+        SmallVector<Value> reduced = emitReduction(builder, outputIndices);
+        if (resultShape.empty())
+          return reduced;
+        SmallVector<Value> updated;
+        updated.reserve(numOperands);
+        for (unsigned i = 0; i < numOperands; ++i) {
+          updated.push_back(builder.create<tensor::InsertOp>(
+              loc, reduced[i], currentResults[i], outputIndices));
+        }
+        return updated;
+      }
+
+      Value upper = builder.create<arith::ConstantIndexOp>(
+          loc, inputShape[nonReducedDims[dimPos]]);
+      auto loop = builder.create<scf::ForOp>(
+          loc, zero, upper, one, currentResults,
+          [&](OpBuilder &loopBuilder, Location loopLoc, Value inductionVar,
+              ValueRange iterArgs) {
+            SmallVector<Value> nextIndices(outputIndices.begin(),
+                                           outputIndices.end());
+            nextIndices.push_back(inductionVar);
+            SmallVector<Value> nextResults(iterArgs.begin(), iterArgs.end());
+            SmallVector<Value> yielded = self(
+                self, loopBuilder, dimPos + 1, std::move(nextIndices),
+                std::move(nextResults));
+            loopBuilder.create<scf::YieldOp>(loopLoc, yielded);
+          });
+      return SmallVector<Value>(loop.getResults().begin(),
+                                loop.getResults().end());
+    };
+
+    SmallVector<Value> results =
+        buildLoops(buildLoops, rewriter, 0, {}, resultTensors);
+    rewriter.replaceOp(op, results);
     return success();
   }
 
@@ -1635,7 +1752,6 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
         b.create<linalg::YieldOp>(loc, results);
       });
 
-  auto params = getReduceWithIndexParams(op);
   if (failed(params)) {
     return rewriter.notifyMatchFailure(op, "meaningless reduce operation");
   } else if (params->withIndexType != ReduceWithIndexType::None) {

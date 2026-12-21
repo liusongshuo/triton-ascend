@@ -1143,9 +1143,10 @@ getReduceWithIndexParams(triton::ReduceOp op) {
   }
 
   // check if sequence of predicates matches any sequence for min/max
-  // leftmost/rightmost
+  // leftmost/rightmost. A two-result reduce whose body does not implement
+  // argmin/argmax is a generic multi-result reduction, not a malformed one.
   if (m.find(preds) == m.end()) {
-    return llvm::failure();
+    return ReduceWithIndexParams{};
   }
 
   assert(!signednesses.empty());
