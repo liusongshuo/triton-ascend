@@ -236,6 +236,8 @@ void TritonToStructuredPass::populateTritonToStructuredCanonicalizationPatterns(
   // TODO enable this optimization after fixing the bisheng bug it causes in
   // current version
   // patterns.add<CannonicalizerConverter::CmpConverter>(patterns.getContext());
+  patterns.add<CannonicalizerConverter::DivRemIdentityConverter>(
+      patterns.getContext());
   patterns.add<CannonicalizerConverter::PromotePointerIterArgsPattern>(
       patterns.getContext());
   patterns.add<CannonicalizerConverter::SimplifyTensorIterArgsPattern>(

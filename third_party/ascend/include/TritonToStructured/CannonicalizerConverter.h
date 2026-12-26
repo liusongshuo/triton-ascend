@@ -60,6 +60,20 @@ public:
                                 PatternRewriter &rewriter) const override;
 };
 
+// Fold `(x % c) + c * (x / c)` (and commuted forms) back to `x` for
+// compile-time positive constants c, under truncating signed/unsigned
+// division semantics. This restores unit-stride pointer analysis when a
+// frontend unflattens and recomposes a linear index.
+class DivRemIdentityConverter : public OpRewritePattern<arith::AddIOp> {
+public:
+  explicit DivRemIdentityConverter(MLIRContext *context)
+      : OpRewritePattern<arith::AddIOp>(context) {}
+  using OpRewritePattern<arith::AddIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddIOp op,
+                                PatternRewriter &rewriter) const override;
+};
+
 class AddPtrSplatConverter : public OpRewritePattern<triton::AddPtrOp> {
 public:
   explicit AddPtrSplatConverter(MLIRContext *context)

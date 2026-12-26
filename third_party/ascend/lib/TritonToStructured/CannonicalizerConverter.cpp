@@ -144,6 +144,75 @@ LogicalResult CmpConverter::matchAndRewrite(arith::CmpIOp cmpOp,
   return success();
 }
 
+namespace {
+
+bool getPositiveSplatConstant(Value value, APInt &constant) {
+  if (matchPattern(value, m_ConstantInt(&constant)))
+    return constant.isStrictlyPositive();
+
+  DenseElementsAttr dense;
+  if (!matchPattern(value, m_Constant(&dense)) || !dense.isSplat() ||
+      !dense.getElementType().isInteger())
+    return false;
+  constant = dense.getSplatValue<APInt>();
+  return constant.isStrictlyPositive();
+}
+
+bool matchDivRemPair(Value remValue, Value mulValue, Value &dividend,
+                     Value &divisor) {
+  Operation *remOp = remValue.getDefiningOp();
+  if (!remOp || !isa<arith::RemSIOp, arith::RemUIOp>(remOp))
+    return false;
+  auto mul = mulValue.getDefiningOp<arith::MulIOp>();
+  if (!mul)
+    return false;
+
+  Operation *divOp = nullptr;
+  Value mulOther;
+  if (Operation *lhsDef = mul.getLhs().getDefiningOp();
+      lhsDef && isa<arith::DivSIOp, arith::DivUIOp>(lhsDef)) {
+    divOp = lhsDef;
+    mulOther = mul.getRhs();
+  } else if (Operation *rhsDef = mul.getRhs().getDefiningOp();
+             rhsDef && isa<arith::DivSIOp, arith::DivUIOp>(rhsDef)) {
+    divOp = rhsDef;
+    mulOther = mul.getLhs();
+  } else {
+    return false;
+  }
+
+  if (isa<arith::RemSIOp>(remOp) != isa<arith::DivSIOp>(divOp))
+    return false;
+  if (remOp->getOperand(0) != divOp->getOperand(0) ||
+      remOp->getOperand(1) != divOp->getOperand(1) ||
+      mulOther != remOp->getOperand(1))
+    return false;
+
+  dividend = remOp->getOperand(0);
+  divisor = remOp->getOperand(1);
+  return true;
+}
+
+} // namespace
+
+LogicalResult
+DivRemIdentityConverter::matchAndRewrite(arith::AddIOp addOp,
+                                         PatternRewriter &rewriter) const {
+  Value dividend, divisor;
+  bool matched =
+      matchDivRemPair(addOp.getLhs(), addOp.getRhs(), dividend, divisor) ||
+      matchDivRemPair(addOp.getRhs(), addOp.getLhs(), dividend, divisor);
+  if (!matched || addOp.getType() != dividend.getType())
+    return failure();
+
+  APInt constant;
+  if (!getPositiveSplatConstant(divisor, constant))
+    return failure();
+
+  rewriter.replaceOp(addOp, dividend);
+  return success();
+}
+
 // Detect when both operands of the cmpOp are triton::SplatOp. If so,
 // replace the original comparison by comparing the underlying scalar values
 // and then splatting (broadcasting) the scalar comparison result back to the
